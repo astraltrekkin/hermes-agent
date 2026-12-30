@@ -218,6 +218,54 @@ def hash_url(url: str) -> str:
     return retry_network(request)
 
 
+# Realpath of a destination → whether that volume folds letter case in names.
+# extractall asks the filter once per member; probe once per volume per process.
+_CASE_INSENSITIVE_DEST: dict[str, bool] = {}
+
+
+def _casefold_self_symlink(name: str, linkname: str) -> bool:
+    """True when a relative symlink names itself once letter case is ignored.
+
+    python-build-standalone's linux terminfo packs pairs such as
+    ``N/NCR260VT300WPP -> ../n/ncr260vt300wpp``. On a case-insensitive volume
+    those spellings are one path, so the link is a self-loop and writing the
+    later regular file fails with ELOOP (#179521).
+    """
+    import posixpath
+
+    target = posixpath.normpath(posixpath.join(posixpath.dirname(name), linkname))
+    return target.casefold() == posixpath.normpath(name).casefold()
+
+
+def _destination_ignores_case(dest: str) -> bool:
+    """Probe whether ``dest``'s volume treats names that differ only by case as one.
+
+    Uses ``os.unlink`` (not ``Path.unlink``) so a test or caller that stubs the
+    Path method cannot leave the probe behind inside a store entry.
+    """
+    key = os.path.realpath(dest)
+    cached = _CASE_INSENSITIVE_DEST.get(key)
+    if cached is not None:
+        return cached
+    os.makedirs(key, exist_ok=True)
+    probe = os.path.join(key, f".hermes-case-probe-{os.getpid()}")
+    alt = os.path.join(key, os.path.basename(probe).swapcase())
+    if probe == alt:
+        _CASE_INSENSITIVE_DEST[key] = False
+        return False
+    try:
+        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        ignores = os.path.lexists(alt)
+    except OSError:
+        ignores = False
+    finally:
+        with suppress(OSError):
+            os.unlink(probe)
+    _CASE_INSENSITIVE_DEST[key] = ignores
+    return ignores
+
+
 def _tar_filter(member, dest: str):
     """The stdlib 'data' filter, with symlink targets resolved from the link's own
     directory. Bootstrap interpreters (Ubuntu 22.04 ships 3.10) resolve them from
@@ -228,6 +276,10 @@ def _tar_filter(member, dest: str):
         if os.path.isabs(member.linkname):
             raise tarfile.AbsoluteLinkError(member)
         name = member.name.rstrip("/")
+        # On APFS/virtiofs/etc. a casefold-self link is a loop; skip it so the
+        # real file that follows can land. Case-sensitive volumes keep the link.
+        if _destination_ignores_case(dest) and _casefold_self_symlink(name, member.linkname):
+            return None
         placed = os.path.realpath(os.path.join(dest, name))
         link_dir = os.path.dirname(name)
         target = os.path.realpath(os.path.join(dest, link_dir, member.linkname))
