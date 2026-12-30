@@ -535,3 +535,75 @@ class TestStoreIsolation:
         weird.write_bytes(b"not really")
         with pytest.raises(ValueError, match="unsupported archive"):
             extract(weird, tmp_path / "dest")
+
+
+def _terminfo_casefold_self_archive(path: Path) -> Path:
+    """Minimal stand-in for the linux python-build-standalone terminfo clash (#179521).
+
+    Order matches the failing archive: the upper-case symlink is stored before
+    the lower-case regular file it aliases under case folding.
+    """
+    with tarfile.open(path, "w:gz") as tf:
+        for name in (
+            "share/",
+            "share/terminfo/",
+            "share/terminfo/n/",
+            "share/terminfo/N/",
+        ):
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.DIRTYPE
+            info.mode = 0o755
+            tf.addfile(info)
+        _tar_symlink(tf, "share/terminfo/N/NCR260VT300WPP", "../n/ncr260vt300wpp")
+        data = b"terminfo-entry"
+        entry = tarfile.TarInfo("share/terminfo/n/ncr260vt300wpp")
+        entry.size = len(data)
+        entry.mode = 0o644
+        tf.addfile(entry, io.BytesIO(data))
+    return path
+
+
+@posix_only
+class TestCaseInsensitiveTerminfoExtract:
+    """Regression for #179521: unpacking linux CPython onto a case-insensitive
+    HERMES_HOME (APFS shared into a Linux guest) must not ELOOP on terminfo."""
+
+    def test_casefold_self_symlink_helper(self):
+        from pm.store import _casefold_self_symlink
+
+        assert _casefold_self_symlink(
+            "share/terminfo/N/NCR260VT300WPP", "../n/ncr260vt300wpp"
+        )
+        assert not _casefold_self_symlink(
+            "share/terminfo/n/xterm", "../n/xterm-256color"
+        )
+
+    def test_casefold_self_symlink_kept_when_volume_is_case_sensitive(
+        self, tmp_path, monkeypatch
+    ):
+        from pm import store as store_mod
+
+        monkeypatch.setattr(store_mod, "_destination_ignores_case", lambda dest: False)
+        archive = _terminfo_casefold_self_archive(tmp_path / "py.tar.gz")
+        dest = tmp_path / "out"
+        extract(archive, dest)
+
+        link = dest / "share" / "terminfo" / "N" / "NCR260VT300WPP"
+        payload = dest / "share" / "terminfo" / "n" / "ncr260vt300wpp"
+        assert link.is_symlink()
+        assert payload.read_bytes() == b"terminfo-entry"
+
+    def test_casefold_self_symlink_skipped_when_volume_ignores_case(
+        self, tmp_path, monkeypatch
+    ):
+        from pm import store as store_mod
+
+        monkeypatch.setattr(store_mod, "_destination_ignores_case", lambda dest: True)
+        archive = _terminfo_casefold_self_archive(tmp_path / "py.tar.gz")
+        dest = tmp_path / "out"
+        extract(archive, dest)
+
+        payload = dest / "share" / "terminfo" / "n" / "ncr260vt300wpp"
+        assert payload.read_bytes() == b"terminfo-entry"
+        # The upper-case alias was the self-loop; skipping it leaves no broken link.
+        assert not (dest / "share" / "terminfo" / "N" / "NCR260VT300WPP").exists()
